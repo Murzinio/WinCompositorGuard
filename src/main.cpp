@@ -250,6 +250,31 @@ static DWORD token_integrity(HANDLE token) {
 }
 
 static bool normal_user_token(HANDLE token, HANDLE source) {
+    TOKEN_ELEVATION baselineElevation{};
+    TOKEN_ELEVATION derivedElevation{};
+    TOKEN_ELEVATION_TYPE baselineElevationType{};
+    TOKEN_ELEVATION_TYPE derivedElevationType{};
+    query_token(source, TokenElevation, baselineElevation);
+    query_token(token, TokenElevation, derivedElevation);
+    query_token(source, TokenElevationType, baselineElevationType);
+    query_token(token, TokenElevationType, derivedElevationType);
+    std::cerr << "source: integrity=" << token_integrity(source) << " elevated=" << baselineElevation.TokenIsElevated
+              << " elevation type=" << baselineElevationType << '\n'
+              << "derived: integrity=" << token_integrity(token) << " elevated=" << derivedElevation.TokenIsElevated
+              << " elevation type=" << derivedElevationType << '\n';
+    const auto diagnosticGroups = query_token(token, TokenGroups);
+    if (!diagnosticGroups.empty()) {
+        const auto* groups = reinterpret_cast<const TOKEN_GROUPS*>(diagnosticGroups.data());
+        for (DWORD i = 0; i < groups->GroupCount; ++i) {
+            const auto& group = groups->Groups[i];
+            LPSTR sid = nullptr;
+            if (ConvertSidToStringSidA(group.Sid, &sid)) {
+                if (std::string_view(sid).starts_with("S-1-5-32-") || std::string_view(sid) == "S-1-5-114")
+                    std::cerr << sid << " attributes=" << std::hex << group.Attributes << std::dec << '\n';
+                LocalFree(sid);
+            }
+        }
+    }
     TOKEN_TYPE type{};
     TOKEN_ELEVATION elevation{};
     DWORD uiAccess = 0;
@@ -286,7 +311,7 @@ static bool normal_user_token(HANDLE token, HANDLE source) {
 static UniqueHandle limited_user_token() {
     HANDLE processToken = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &processToken)) {
-        return UniqueHandle(nullptr, CloseHandle);
+        { std::cerr << "token pipeline line " << __LINE__ << " Win32 " << GetLastError() << '\n'; return UniqueHandle(nullptr, CloseHandle); }
     }
     const UniqueHandle source(processToken, CloseHandle);
 
@@ -294,38 +319,38 @@ static UniqueHandle limited_user_token() {
     // from our own primary token regardless of whether the account has split tokens.
     SAFER_LEVEL_HANDLE level = nullptr;
     if (!SaferCreateLevel(SAFER_SCOPEID_MACHINE, SAFER_LEVELID_NORMALUSER, SAFER_LEVEL_OPEN, &level, nullptr)) {
-        return UniqueHandle(nullptr, CloseHandle);
+        { std::cerr << "token pipeline line " << __LINE__ << " Win32 " << GetLastError() << '\n'; return UniqueHandle(nullptr, CloseHandle); }
     }
     HANDLE saferToken = nullptr;
     const BOOL computed = SaferComputeTokenFromLevel(level, source.get(), &saferToken, 0, nullptr);
     SaferCloseLevel(level);
     const UniqueHandle safer(saferToken, CloseHandle);
-    if (!computed || !safer) return UniqueHandle(nullptr, CloseHandle);
+    if (!computed || !safer) { std::cerr << "token pipeline line " << __LINE__ << " Win32 " << GetLastError() << '\n'; return UniqueHandle(nullptr, CloseHandle); }
 
     HANDLE strippedToken = nullptr;
     if (!CreateRestrictedToken(safer.get(), DISABLE_MAX_PRIVILEGE, 0, nullptr, 0, nullptr,
-                               0, nullptr, &strippedToken)) return UniqueHandle(nullptr, CloseHandle);
+                               0, nullptr, &strippedToken)) { std::cerr << "token pipeline line " << __LINE__ << " Win32 " << GetLastError() << '\n'; return UniqueHandle(nullptr, CloseHandle); }
     const UniqueHandle stripped(strippedToken, CloseHandle);
     HANDLE primaryToken = nullptr;
     constexpr DWORD access = TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_IMPERSONATE |
                              TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT;
     if (!DuplicateTokenEx(stripped.get(), access, nullptr, SecurityImpersonation, TokenPrimary, &primaryToken)) {
-        return UniqueHandle(nullptr, CloseHandle);
+        { std::cerr << "token pipeline line " << __LINE__ << " Win32 " << GetLastError() << '\n'; return UniqueHandle(nullptr, CloseHandle); }
     }
     UniqueHandle primary(primaryToken, CloseHandle);
 
     const DWORD integrity = token_integrity(primary.get());
-    if (integrity < SECURITY_MANDATORY_MEDIUM_RID) return UniqueHandle(nullptr, CloseHandle);
+    if (integrity < SECURITY_MANDATORY_MEDIUM_RID) { std::cerr << "token pipeline line " << __LINE__ << " Win32 " << GetLastError() << '\n'; return UniqueHandle(nullptr, CloseHandle); }
     if (integrity > SECURITY_MANDATORY_MEDIUM_RID) {
         alignas(DWORD) BYTE sid[SECURITY_MAX_SID_SIZE]{};
         DWORD size = sizeof(sid);
-        if (!CreateWellKnownSid(WinMediumLabelSid, nullptr, sid, &size)) return UniqueHandle(nullptr, CloseHandle);
+        if (!CreateWellKnownSid(WinMediumLabelSid, nullptr, sid, &size)) { std::cerr << "token pipeline line " << __LINE__ << " Win32 " << GetLastError() << '\n'; return UniqueHandle(nullptr, CloseHandle); }
         TOKEN_MANDATORY_LABEL label{{sid, SE_GROUP_INTEGRITY}};
         if (!SetTokenInformation(primary.get(), TokenIntegrityLevel, &label, sizeof(label) + size)) {
-            return UniqueHandle(nullptr, CloseHandle);
+            { std::cerr << "token pipeline line " << __LINE__ << " Win32 " << GetLastError() << '\n'; return UniqueHandle(nullptr, CloseHandle); }
         }
     }
-    if (!normal_user_token(primary.get(), source.get())) return UniqueHandle(nullptr, CloseHandle);
+    if (!normal_user_token(primary.get(), source.get())) { std::cerr << "token pipeline line " << __LINE__ << " Win32 " << GetLastError() << '\n'; return UniqueHandle(nullptr, CloseHandle); }
     return primary;
 }
 
@@ -340,7 +365,7 @@ public:
         }
         if (GetLastError() != ERROR_NO_TOKEN) return;
         auto token = limited_user_token();
-        if (!token || !ImpersonateLoggedOnUser(token.get())) return;
+        if (!token || !ImpersonateLoggedOnUser(token.get())) { std::cerr << "impersonation Win32 " << GetLastError() << '\n'; return; }
         active_ = true;
         if (editorToken) *editorToken = std::move(token);
     }

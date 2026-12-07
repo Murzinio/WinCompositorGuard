@@ -1,0 +1,20 @@
+name: Profile fixture diagnostics
+on:
+  push:
+    branches: [diag/profile-token-20261207]
+permissions:
+  contents: read
+jobs:
+  profile:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - shell: pwsh
+        run: |
+          icacls ([System.IO.Path]::GetTempPath())
+          icacls $env:LOCALAPPDATA
+          cmake -B build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --config Release --target profile_access_test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir build -C Release -V -R '^profile_access$'
