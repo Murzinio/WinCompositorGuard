@@ -249,44 +249,94 @@ static DWORD token_integrity(HANDLE token) {
     return *GetSidSubAuthority(sid, 0);
 }
 
-static bool normal_user_token(HANDLE token, HANDLE source) {
-    TOKEN_TYPE type{};
-    TOKEN_ELEVATION elevation{};
-    DWORD uiAccess = 0;
-    if (!query_token(token, TokenType, type) || type != TokenPrimary ||
-        !query_token(token, TokenElevation, elevation) || elevation.TokenIsElevated ||
-        !query_token(token, TokenUIAccess, uiAccess) || uiAccess ||
-        token_integrity(token) != SECURITY_MANDATORY_MEDIUM_RID) return false;
+struct ProfileAccessError {
+    const char* reason = nullptr;
+    std::optional<DWORD> win32;
 
-    const auto user = query_token(token, TokenUser);
-    const auto sourceUser = query_token(source, TokenUser);
-    if (user.empty() || sourceUser.empty() ||
-        !EqualSid(reinterpret_cast<const TOKEN_USER*>(user.data())->User.Sid,
-                  reinterpret_cast<const TOKEN_USER*>(sourceUser.data())->User.Sid)) return false;
-
-    const auto groups = query_token(token, TokenGroups);
-    if (groups.empty()) return false;
-    const auto list = reinterpret_cast<const TOKEN_GROUPS*>(groups.data());
-    for (DWORD i = 0; i < list->GroupCount; ++i) {
-        const auto& group = list->Groups[i];
-        if (!(group.Attributes & SE_GROUP_USE_FOR_DENY_ONLY) &&
-            (IsWellKnownSid(group.Sid, WinBuiltinAdministratorsSid) ||
-             IsWellKnownSid(group.Sid, WinBuiltinPowerUsersSid))) return false;
+    static ProfileAccessError last_error(const char* operation) {
+        return {operation, GetLastError()};
     }
 
-    // Verify that the primary token can produce local impersonation.
+    std::string message() const {
+        if (!reason) return {};
+        if (!win32) return reason;
+        return std::string(reason) + " (Win32 " + std::to_string(*win32) + ")";
+    }
+};
+
+static constexpr WELL_KNOWN_SID_TYPE profile_admin_groups[] = {
+    WinBuiltinAdministratorsSid, WinBuiltinPowerUsersSid, WinLocalAccountAndAdministratorSid
+};
+
+static ProfileAccessError validate_profile_token(HANDLE token, HANDLE source) {
+    TOKEN_TYPE type{};
+    if (!query_token(token, TokenType, type)) return ProfileAccessError::last_error("GetTokenInformation(TokenType)");
+    if (type != TokenPrimary) return {"profile token is not primary"};
+
+    DWORD uiAccess = 0;
+    if (!query_token(token, TokenUIAccess, uiAccess)) {
+        return ProfileAccessError::last_error("GetTokenInformation(TokenUIAccess)");
+    }
+    if (uiAccess) return {"profile token grants UIAccess"};
+    if (token_integrity(token) != SECURITY_MANDATORY_MEDIUM_RID) return {"profile token integrity is not medium"};
+
+    const auto user = query_token(token, TokenUser);
+    if (user.empty()) return ProfileAccessError::last_error("GetTokenInformation(profile TokenUser)");
+    const auto sourceUser = query_token(source, TokenUser);
+    if (sourceUser.empty()) return ProfileAccessError::last_error("GetTokenInformation(process TokenUser)");
+    if (!EqualSid(reinterpret_cast<const TOKEN_USER*>(user.data())->User.Sid,
+                  reinterpret_cast<const TOKEN_USER*>(sourceUser.data())->User.Sid)) return {"profile token user changed"};
+
+    const auto groups = query_token(token, TokenGroups);
+    if (groups.empty()) return ProfileAccessError::last_error("GetTokenInformation(TokenGroups)");
+    const auto groupList = reinterpret_cast<const TOKEN_GROUPS*>(groups.data());
+    for (DWORD i = 0; i < groupList->GroupCount; ++i) {
+        const auto& group = groupList->Groups[i];
+        if (group.Attributes & SE_GROUP_USE_FOR_DENY_ONLY) continue;
+        for (const auto sid : profile_admin_groups) {
+            if (IsWellKnownSid(group.Sid, sid)) return {"profile token retains an administrative group"};
+        }
+    }
+
+    const auto privileges = query_token(token, TokenPrivileges);
+    if (privileges.empty()) return ProfileAccessError::last_error("GetTokenInformation(TokenPrivileges)");
+    LUID traverse{};
+    if (!LookupPrivilegeValueW(nullptr, SE_CHANGE_NOTIFY_NAME, &traverse)) {
+        return ProfileAccessError::last_error("LookupPrivilegeValueW(SeChangeNotifyPrivilege)");
+    }
+    const auto privilegeList = reinterpret_cast<const TOKEN_PRIVILEGES*>(privileges.data());
+    for (DWORD i = 0; i < privilegeList->PrivilegeCount; ++i) {
+        const auto& luid = privilegeList->Privileges[i].Luid;
+        if (luid.LowPart != traverse.LowPart || luid.HighPart != traverse.HighPart) {
+            return {"profile token retains a privilege other than traversal"};
+        }
+    }
+
+    // TokenElevationType describes the UAC link. TokenElevation also checks
+    // for administrative authority. Keep it as an additional fail-closed check.
+    TOKEN_ELEVATION elevation{};
+    if (!query_token(token, TokenElevation, elevation)) {
+        return ProfileAccessError::last_error("GetTokenInformation(TokenElevation)");
+    }
+    if (elevation.TokenIsElevated) return {"Windows reports the restricted profile token as elevated"};
+
     HANDLE impersonation = nullptr;
-    if (!DuplicateToken(token, SecurityImpersonation, &impersonation)) return false;
+    if (!DuplicateToken(token, SecurityImpersonation, &impersonation)) {
+        return ProfileAccessError::last_error("DuplicateToken for profile impersonation");
+    }
     const UniqueHandle checkToken(impersonation, CloseHandle);
     SECURITY_IMPERSONATION_LEVEL impersonationLevel{};
-    return query_token(checkToken.get(), TokenImpersonationLevel, impersonationLevel) &&
-           impersonationLevel == SecurityImpersonation;
+    if (!query_token(checkToken.get(), TokenImpersonationLevel, impersonationLevel)) {
+        return ProfileAccessError::last_error("GetTokenInformation(TokenImpersonationLevel)");
+    }
+    if (impersonationLevel != SecurityImpersonation) return {"profile token cannot impersonate locally"};
+    return {};
 }
 
-static UniqueHandle limited_user_token() {
+static ProfileAccessError make_profile_token(UniqueHandle& token) {
     HANDLE processToken = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &processToken)) {
-        return UniqueHandle(nullptr, CloseHandle);
+        return ProfileAccessError::last_error("OpenProcessToken");
     }
     const UniqueHandle source(processToken, CloseHandle);
 
@@ -294,39 +344,60 @@ static UniqueHandle limited_user_token() {
     // from our own primary token regardless of whether the account has split tokens.
     SAFER_LEVEL_HANDLE level = nullptr;
     if (!SaferCreateLevel(SAFER_SCOPEID_MACHINE, SAFER_LEVELID_NORMALUSER, SAFER_LEVEL_OPEN, &level, nullptr)) {
-        return UniqueHandle(nullptr, CloseHandle);
+        return ProfileAccessError::last_error("SaferCreateLevel(NORMALUSER)");
     }
     HANDLE saferToken = nullptr;
     const BOOL computed = SaferComputeTokenFromLevel(level, source.get(), &saferToken, 0, nullptr);
+    const auto computeError = computed ? ProfileAccessError{} :
+        ProfileAccessError::last_error("SaferComputeTokenFromLevel");
     SaferCloseLevel(level);
     const UniqueHandle safer(saferToken, CloseHandle);
-    if (!computed || !safer) return UniqueHandle(nullptr, CloseHandle);
+    if (!computed) return computeError;
+    if (!safer) return {"SaferComputeTokenFromLevel returned no token"};
+
+    // SAFER can leave the local-account administrator SID enabled. Explicitly
+    // make administrative SIDs deny-only so they cannot grant access.
+    struct alignas(DWORD) SidBuffer { BYTE bytes[SECURITY_MAX_SID_SIZE]; };
+    SidBuffer sidBuffers[std::size(profile_admin_groups)]{};
+    SID_AND_ATTRIBUTES denyOnly[std::size(profile_admin_groups)]{};
+    for (size_t i = 0; i < std::size(profile_admin_groups); ++i) {
+        DWORD size = sizeof(sidBuffers[i].bytes);
+        if (!CreateWellKnownSid(profile_admin_groups[i], nullptr, sidBuffers[i].bytes, &size)) {
+            return ProfileAccessError::last_error("CreateWellKnownSid for profile group restriction");
+        }
+        denyOnly[i].Sid = sidBuffers[i].bytes;
+    }
 
     HANDLE strippedToken = nullptr;
-    if (!CreateRestrictedToken(safer.get(), DISABLE_MAX_PRIVILEGE, 0, nullptr, 0, nullptr,
-                               0, nullptr, &strippedToken)) return UniqueHandle(nullptr, CloseHandle);
+    if (!CreateRestrictedToken(safer.get(), DISABLE_MAX_PRIVILEGE, static_cast<DWORD>(std::size(denyOnly)),
+                               denyOnly, 0, nullptr, 0, nullptr, &strippedToken)) {
+        return ProfileAccessError::last_error("CreateRestrictedToken");
+    }
     const UniqueHandle stripped(strippedToken, CloseHandle);
     HANDLE primaryToken = nullptr;
     constexpr DWORD access = TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_IMPERSONATE |
                              TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT;
     if (!DuplicateTokenEx(stripped.get(), access, nullptr, SecurityImpersonation, TokenPrimary, &primaryToken)) {
-        return UniqueHandle(nullptr, CloseHandle);
+        return ProfileAccessError::last_error("DuplicateTokenEx for profile primary token");
     }
     UniqueHandle primary(primaryToken, CloseHandle);
 
     const DWORD integrity = token_integrity(primary.get());
-    if (integrity < SECURITY_MANDATORY_MEDIUM_RID) return UniqueHandle(nullptr, CloseHandle);
+    if (integrity < SECURITY_MANDATORY_MEDIUM_RID) return {"profile token integrity is below medium or unavailable"};
     if (integrity > SECURITY_MANDATORY_MEDIUM_RID) {
         alignas(DWORD) BYTE sid[SECURITY_MAX_SID_SIZE]{};
         DWORD size = sizeof(sid);
-        if (!CreateWellKnownSid(WinMediumLabelSid, nullptr, sid, &size)) return UniqueHandle(nullptr, CloseHandle);
+        if (!CreateWellKnownSid(WinMediumLabelSid, nullptr, sid, &size)) {
+            return ProfileAccessError::last_error("CreateWellKnownSid(WinMediumLabelSid)");
+        }
         TOKEN_MANDATORY_LABEL label{{sid, SE_GROUP_INTEGRITY}};
         if (!SetTokenInformation(primary.get(), TokenIntegrityLevel, &label, sizeof(label) + size)) {
-            return UniqueHandle(nullptr, CloseHandle);
+            return ProfileAccessError::last_error("SetTokenInformation(TokenIntegrityLevel)");
         }
     }
-    if (!normal_user_token(primary.get(), source.get())) return UniqueHandle(nullptr, CloseHandle);
-    return primary;
+    const auto error = validate_profile_token(primary.get(), source.get());
+    if (!error.reason) token = std::move(primary);
+    return error;
 }
 
 class ProfileAccess {
@@ -336,11 +407,20 @@ public:
         HANDLE existing = nullptr;
         if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &existing)) {
             CloseHandle(existing);
+            error_ = {"thread is already impersonating"};
             return;
         }
-        if (GetLastError() != ERROR_NO_TOKEN) return;
-        auto token = limited_user_token();
-        if (!token || !ImpersonateLoggedOnUser(token.get())) return;
+        if (GetLastError() != ERROR_NO_TOKEN) {
+            error_ = ProfileAccessError::last_error("OpenThreadToken");
+            return;
+        }
+        UniqueHandle token(nullptr, CloseHandle);
+        error_ = make_profile_token(token);
+        if (error_.reason) return;
+        if (!ImpersonateLoggedOnUser(token.get())) {
+            error_ = ProfileAccessError::last_error("ImpersonateLoggedOnUser");
+            return;
+        }
         active_ = true;
         if (editorToken) *editorToken = std::move(token);
     }
@@ -351,7 +431,9 @@ public:
         if (active_ && !RevertToSelf()) std::terminate();
     }
     explicit operator bool() const { return active_; }
+    const ProfileAccessError& error() const { return error_; }
 private:
+    ProfileAccessError error_{};
     bool active_ = false;
 };
 

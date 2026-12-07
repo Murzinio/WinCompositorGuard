@@ -8,14 +8,20 @@ namespace {
 namespace fs = std::filesystem;
 
 void check(bool condition, const char* message) {
-    if (!condition) throw std::runtime_error(std::string(message) + " (Win32 " +
-                                             std::to_string(GetLastError()) + ")");
+    if (!condition) throw std::runtime_error(message);
+}
+
+void check_win32(bool condition, const char* message) {
+    if (!condition) {
+        const DWORD error = GetLastError();
+        throw std::runtime_error(std::string(message) + " (Win32 " + std::to_string(error) + ")");
+    }
 }
 
 UniqueHandle thread_token() {
     HANDLE token = nullptr;
     if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token)) {
-        check(GetLastError() == ERROR_NO_TOKEN, "could not query the thread token");
+        check_win32(GetLastError() == ERROR_NO_TOKEN, "OpenThreadToken");
     }
     return UniqueHandle(token, CloseHandle);
 }
@@ -23,6 +29,9 @@ UniqueHandle thread_token() {
 void check_normal_user(HANDLE token, HANDLE source) {
     TOKEN_ELEVATION elevation{};
     check(query_token(token, TokenElevation, elevation) && !elevation.TokenIsElevated, "token is elevated");
+    DWORD uiAccess = 0;
+    check_win32(query_token(token, TokenUIAccess, uiAccess), "GetTokenInformation(TokenUIAccess)");
+    check(uiAccess == 0, "token grants UIAccess");
     check(token_integrity(token) == SECURITY_MANDATORY_MEDIUM_RID, "token integrity is outside normal-user level");
     const auto user = query_token(token, TokenUser);
     const auto original = query_token(source, TokenUser);
@@ -48,13 +57,15 @@ void check_normal_user(HANDLE token, HANDLE source) {
         const auto& group = groupList->Groups[i];
         check((group.Attributes & SE_GROUP_USE_FOR_DENY_ONLY) ||
               (!IsWellKnownSid(group.Sid, WinBuiltinAdministratorsSid) &&
-               !IsWellKnownSid(group.Sid, WinBuiltinPowerUsersSid)), "token retains a privileged group");
+               !IsWellKnownSid(group.Sid, WinBuiltinPowerUsersSid) &&
+               !IsWellKnownSid(group.Sid, WinLocalAccountAndAdministratorSid)), "token retains a privileged group");
     }
 }
 
 struct Fixture {
     fs::path directory;
     ~Fixture() {
+        if (directory.empty()) return;
         std::error_code error;
         fs::remove_all(directory, error);
     }
@@ -62,19 +73,21 @@ struct Fixture {
 
 void test_profile_access() {
     HANDLE original = nullptr;
-    check(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &original), "could not open process token");
+    check_win32(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &original), "OpenProcessToken");
     const UniqueHandle source(original, CloseHandle);
     check(!thread_token(), "test started impersonating");
     GUID id{};
     wchar_t name[40]{};
     check(SUCCEEDED(CoCreateGuid(&id)) && StringFromGUID2(id, name, 40), "could not name test directory");
-    const Fixture fixture{fs::temp_directory_path() / name};
-    const auto configPath = (fixture.directory / L"config.ini").native();
+    const auto directory = fs::temp_directory_path() / name;
+    const auto configPath = (directory / L"config.ini").native();
+    Fixture fixture;
     UniqueHandle primary(nullptr, CloseHandle);
     struct Unwind {};
     try {
         const ProfileAccess profile(&primary);
-        check(profile && primary, "could not impersonate a normal user");
+        if (!profile) throw std::runtime_error(profile.error().message());
+        check(primary != nullptr, "profile access did not supply an editor token");
         TOKEN_TYPE type{};
         check(query_token(primary.get(), TokenType, type) && type == TokenPrimary,
               "editor token is not primary");
@@ -92,7 +105,8 @@ void test_profile_access() {
         }
         check(thread_token() != nullptr, "nested failure reverted the caller's impersonation");
 
-        check(CreateDirectoryW(fixture.directory.c_str(), nullptr), "could not create fixture as normal user");
+        check_win32(CreateDirectoryW(directory.c_str(), nullptr), "CreateDirectoryW in TEMP as normal user");
+        fixture.directory = directory;
         check(write_default_config_if_missing(configPath) && write_default_config_if_missing(configPath),
               "could not create or reopen fixture config as normal user");
         const auto config = protected_install::open_file(configPath, GENERIC_READ, FILE_SHARE_READ, 0);
@@ -109,15 +123,15 @@ void test_profile_access() {
               defaults.hookProtectedProcs.contains(L"explorer.exe") && defaults.autoPauseProcs.empty(),
               "generated defaults lost an editable list or core shell protection");
 
-        const auto download = (fixture.directory / L"download.bin").native();
+        const auto download = (directory / L"download.bin").native();
         {
             const auto file = CreateFileW(download.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                                           FILE_ATTRIBUTE_NORMAL, nullptr);
-            check(file != INVALID_HANDLE_VALUE, "could not create isolated checksum fixture");
+            check_win32(file != INVALID_HANDLE_VALUE, "CreateFileW for isolated checksum fixture");
             const UniqueHandle writer(file, CloseHandle);
             DWORD written = 0;
-            check(WriteFile(writer.get(), "abc", 3, &written, nullptr) && written == 3,
-                  "could not write isolated checksum fixture");
+            check_win32(WriteFile(writer.get(), "abc", 3, &written, nullptr), "WriteFile for isolated checksum fixture");
+            check(written == 3, "incomplete write to isolated checksum fixture");
         }
         const protected_install::Source image(download);
         check(image.file && compute_file_sha256_hex(image.file.get()) ==
