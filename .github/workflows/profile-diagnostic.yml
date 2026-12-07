@@ -15,6 +15,6 @@ jobs:
           icacls $env:LOCALAPPDATA
           cmake -B build -A x64
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build build --config Release --target profile_access_test
+          cmake --build build --config Release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ctest --test-dir build -C Release -V -R '^profile_access$'
+          ctest --test-dir build -C Release --output-on-failure
